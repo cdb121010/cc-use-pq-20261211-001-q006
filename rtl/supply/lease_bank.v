@@ -29,6 +29,7 @@ module lease_bank (
     output wire [7:0]  event_epoch,
     output wire [7:0]  event_gap,
     output wire [39:0] event_contract,
+    input wire [31:0]  trial_load,
     output wire [3:0]  leased,
     output wire [3:0]  settle_due,
     output wire [3:0]  deadline,
@@ -79,8 +80,10 @@ module lease_bank (
             assign settle_due[index] = starting && elapsed;
             assign deadline[index] = running && elapsed;
             // A gate may already be off. Reserved power changes on its audited transition.
+            // Maintenance trials are separate permits but share the same ledger budgets.
             assign cost[index] = starting ? surge[index] :
-                                 running ? steady[index] : 8'd0;
+                                 running ? steady[index] :
+                                 trial_load[index*8 +: 8];
         end
     endgenerate
 

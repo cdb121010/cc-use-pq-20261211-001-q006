@@ -22,7 +22,7 @@ test: $(BUILD)/hub_tb $(BUILD)/supply_tb
 	$(VVP) "$(BUILD)/hub_tb" +case=all
 
 synth: | $(BUILD)
-	$(YOSYS) -Q -l "$(BUILD)/synth.log" -p 'read_verilog -Irtl $(RTL); hierarchy -check -top $(TOP); proc; select -assert-none t:$$dlatch t:$$adlatch t:$$dlatchsr; synth -top $(TOP) -flatten; check -assert; select -assert-none t:$$_DLATCH_*; select -assert-max 20000 t:*; stat; write_json $(BUILD)/hub.json'
+	$(YOSYS) -Q -l "$(BUILD)/synth.log" -p 'read_verilog -Irtl $(RTL); hierarchy -check -top $(TOP); proc; select -assert-none t:$$dlatch t:$$adlatch t:$$dlatchsr; synth -top $(TOP) -flatten; check -assert; select -assert-none t:$$_DLATCH_*; select -assert-max 24000 t:*; stat; write_json $(BUILD)/hub.json'
 
 acceptance: $(BUILD)/hub_tb
 	$(VVP) "$(BUILD)/hub_tb" +case=handover +vcd=$(BUILD)/handover.vcd

@@ -3,7 +3,7 @@
 
 module operation_record (
     input wire         fire,
-    input wire [3:0]   kind,
+    input wire [4:0]   kind,
     input wire [1:0]   station,
     input wire [11:0]  command_ticket,
     input wire [7:0]   command_patience,
@@ -12,26 +12,36 @@ module operation_record (
     input wire [3:0]   submission_result,
     input wire [3:0]   cancellation_result,
     input wire [3:0]   completion_result,
+    input wire [3:0]   maintenance_result,
+    input wire [3:0]   plan_result,
 
     input wire [7:0]   epoch,
-    input wire [40:0]  request_profile,
+    input wire [40:0] request_profile,
     input wire         station_isolated,
     input wire         rearm_ready,
     input wire [1:0]   quiet,
     input wire         waiting,
     input wire [11:0]  waiting_ticket,
-    input wire [7:0]   waiting_epoch,
-    input wire [7:0]   waiting_age,
-    input wire [40:0]  waiting_profile,
+    input wire [7:0]  waiting_epoch,
+    input wire [7:0]  waiting_age,
+    input wire [40:0] waiting_profile,
     input wire         leased,
     input wire [11:0]  lease_ticket,
-    input wire [7:0]   lease_epoch,
-    input wire [1:0]   phase,
-    input wire [7:0]   lease_gap,
+    input wire [7:0]  lease_epoch,
+    input wire [1:0]  phase,
+    input wire [7:0]  lease_gap,
     input wire [39:0]  lease_contract,
-    input wire [11:0]  trunk_used,
-    input wire [11:0]  west_used,
-    input wire [11:0]  east_used,
+    input wire         station_maint,
+    input wire         station_trial,
+    input wire [1:0]  zone_frozen,
+    input wire         zone_drained,
+    input wire [11:0]  plan_ticket,
+    input wire [7:0]  plan_power,
+    input wire [7:0]  plan_span,
+    input wire [7:0]  trial_remaining,
+    input wire [11:0] trunk_used,
+    input wire [11:0] west_used,
+    input wire [11:0] east_used,
 
     output wire        submitted,
     output wire        removed,
@@ -40,7 +50,11 @@ module operation_record (
     output wire        released,
     output wire        tripped,
     output wire        rearmed,
-    output wire [125:0] body
+    output wire        maintain_pulse,
+    output wire        recover_pulse,
+    output wire        trial_start_pulse,
+    output wire        trial_end_pulse,
+    output wire [126:0] body
 );
 
     reg [3:0] result;
@@ -55,6 +69,10 @@ module operation_record (
     reg route_release;
     reg route_trip;
     reg route_rearm;
+    reg route_maintain;
+    reg route_recover;
+    reg route_trial_start;
+    reg route_trial_end;
 
     assign submitted = fire && route_submit;
     assign removed = fire && route_remove;
@@ -63,6 +81,10 @@ module operation_record (
     assign released = fire && route_release;
     assign tripped = fire && route_trip;
     assign rearmed = fire && route_rearm;
+    assign maintain_pulse = fire && route_maintain;
+    assign recover_pulse = fire && route_recover;
+    assign trial_start_pulse = fire && route_trial_start;
+    assign trial_end_pulse = fire && route_trial_end;
     assign body = {kind, result, station, ticket, event_epoch, phase, phase_after,
                    trunk_used, west_used, east_used, detail};
 
@@ -79,6 +101,10 @@ module operation_record (
         route_release = 1'b0;
         route_trip = 1'b0;
         route_rearm = 1'b0;
+        route_maintain = 1'b0;
+        route_recover = 1'b0;
+        route_trial_start = 1'b0;
+        route_trial_end = 1'b0;
 
         case (kind)
             `EV_SUBMIT: begin
@@ -149,14 +175,24 @@ module operation_record (
                 route_release = 1'b1;
             end
             `EV_TRIP: begin
+                // Flag bit 16 sits above the power/remaining bytes that the trial
+                // branch writes into [15:0], so it cannot be overwritten by them.
                 detail[9:8] = {leased, waiting};
+                detail[16] = station_trial;
                 route_trip = 1'b1;
+                // A maintenance trial, an ordinary lease and a frozen wait can coexist.
+                // Leases release first; otherwise the trial outranks a parked wait so
+                // the trip receipt keeps the trial credential instead of the wait ticket.
                 if (leased) begin
                     phase_after = `RUN_IDLE;
                     ticket = lease_ticket;
                     event_epoch = lease_epoch;
                     detail[7:0] = lease_gap;
                     route_release = 1'b1;
+                end else if (station_trial) begin
+                    ticket = plan_ticket;
+                    detail[7:0] = trial_remaining;
+                    detail[15:8] = plan_power;
                 end else if (waiting) begin
                     ticket = waiting_ticket;
                     event_epoch = waiting_epoch;
@@ -170,9 +206,42 @@ module operation_record (
                 if (kind == `EV_CFG_PUB && result == `RESULT_OK)
                     event_epoch = epoch + 1'b1;
             end
+            `EV_CFG_TRIAL: begin
+                result = plan_result;
+                detail[47:0] = config_data;
+            end
+            `EV_MAINTAIN: begin
+                result = maintenance_result;
+                ticket = command_ticket;
+                detail[7:0] = {6'd0, zone_frozen};
+                detail[8] = zone_drained;
+                detail[9] = station_maint;
+                route_maintain = result == `RESULT_OK;
+            end
+            `EV_RECOVER: begin
+                result = maintenance_result;
+                ticket = command_ticket;
+                detail[7:0] = {6'd0, zone_frozen};
+                detail[8] = zone_drained;
+                route_recover = result == `RESULT_OK;
+            end
+            `EV_TRIAL: begin
+                result = maintenance_result;
+                ticket = command_ticket;
+                detail[11:0] = plan_ticket;
+                detail[19:12] = plan_power;
+                detail[27:20] = plan_span;
+                detail[28] = zone_drained;
+                route_trial_start = result == `RESULT_OK;
+            end
+            `EV_TRIAL_END: begin
+                ticket = plan_ticket;
+                detail[11:0] = plan_ticket;
+                detail[19:12] = plan_power;
+                detail[27:20] = trial_remaining;
+                route_trial_end = 1'b1;
+            end
             default: result = `RESULT_INVALID;
         endcase
     end
 endmodule
-
-

@@ -9,6 +9,7 @@ module supply_tb;
     reg [3:0] expired = 0;
     reg [3:0] isolated = 0;
     reg [3:0] cooling = 0;
+    reg [3:0] maintenance = 0;
     reg [3:0] priority_job = 0;
     reg [31:0] ages = 0;
     reg [31:0] surge_costs = {8'd20, 8'd20, 8'd20, 8'd20};
@@ -49,7 +50,10 @@ module supply_tb;
     reg [15:0] previous_wait;
     reg [31:0] previous_tick;
 
-    power_selector selector (.*);
+    power_selector selector (
+        .*,
+        .maintenance(maintenance)
+    );
     event_fifo #(.ADDRESS_BITS(1), .BODY_WIDTH(8)) journal (.*);
 
     always #5 clk = ~clk;

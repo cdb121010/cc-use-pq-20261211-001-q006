@@ -8,6 +8,7 @@ module power_selector (
     input wire [3:0]   expired,
     input wire [3:0]   isolated,
     input wire [3:0]   cooling,
+    input wire [3:0]   maintenance,
     input wire [3:0]   priority_job,
     input wire [31:0]  ages,
     input wire [31:0]  surge_costs,
@@ -49,6 +50,8 @@ module power_selector (
             always @* begin
                 if (!pending[station])
                     reason = `WAIT_EMPTY;
+                else if (maintenance[station])
+                    reason = `WAIT_MAINT;
                 else if (isolated[station] || cooling[station])
                     reason = `WAIT_HOLD;
                 else if (expired[station])

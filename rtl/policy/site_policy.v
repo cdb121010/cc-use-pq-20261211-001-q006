@@ -5,7 +5,7 @@ module site_policy (
     input wire         clk,
     input wire         rst_n,
     input wire         apply,
-    input wire [1:0]   opcode,
+    input wire [2:0]   opcode,
     input wire [1:0]   target,
     input wire [47:0]  value,
     input wire [11:0]  trunk_used,

@@ -10,6 +10,7 @@ module safety_interlock (
     input wire         release_lease,
     input wire [1:0]   change_station,
     input wire [7:0]   required_gap,
+    input wire [3:0]   trial_permit,
     output wire [3:0]  isolated,
     output wire [3:0]  cooling,
     output wire [3:0]  switch_enable,
@@ -32,7 +33,10 @@ module safety_interlock (
     assign synchronized_fault = fault_sync;
     assign isolated = fault_sync | locked;
     assign trip_due = unreported;
-    assign switch_enable = leased & ~fault & ~isolated & ~deadline & {4{rst_n}};
+    // Raw protection level cuts ordinary and maintenance permits alike, ahead
+    // of the synchronized capture that owns the ledger release.
+    assign switch_enable = (leased | trial_permit) & ~fault & ~isolated &
+                           ~deadline & {4{rst_n}};
 
     generate
         for (index = 0; index < 4; index = index + 1) begin : safety_status

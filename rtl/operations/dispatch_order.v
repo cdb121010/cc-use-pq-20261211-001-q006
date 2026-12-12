@@ -9,15 +9,16 @@ module dispatch_order (
     input wire [3:0] run_deadlines,
     input wire [3:0] wait_deadlines,
     input wire [3:0] startup_done,
+    input wire [3:0] trial_due,
     input wire [3:0] isolated,
 
     input wire       command_valid,
     output wire      command_ready,
-    input wire [1:0] command_kind,
+    input wire [2:0] command_kind,
     input wire [1:0] command_station,
     input wire       config_valid,
     output wire      config_ready,
-    input wire [1:0] config_kind,
+    input wire [2:0] config_kind,
     input wire [1:0] config_station,
 
     input wire       grant_valid,
@@ -25,7 +26,7 @@ module dispatch_order (
 
     output reg       event_valid,
     output wire      fire,
-    output reg [3:0] event_kind,
+    output reg [4:0] event_kind,
     output reg [1:0] event_station
 );
     reg prefer_config;
@@ -39,6 +40,7 @@ module dispatch_order (
     wire [3:0] expiring = run_deadlines & ~isolated;
     wire [3:0] abandoning = wait_deadlines & ~isolated;
     wire [3:0] settling = startup_done & ~isolated;
+    wire [3:0] trials_ending = trial_due & ~isolated;
 
     function [1:0] first_station;
         input [3:0] mask;
@@ -78,6 +80,9 @@ module dispatch_order (
         end else if (|settling) begin
             event_kind = `EV_STEADY;
             event_station = first_station(settling);
+        end else if (|trials_ending) begin
+            event_kind = `EV_TRIAL_END;
+            event_station = first_station(trials_ending);
         end else if (grant_valid && (!host_valid || prefer_grant)) begin
             grant_selected = 1'b1;
             event_kind = `EV_GRANT;
@@ -92,6 +97,8 @@ module dispatch_order (
                     `CFG_PROFILE: event_kind = `EV_CFG_LOAD;
                     `CFG_COMMIT: event_kind = `EV_CFG_PUB;
                     `CFG_ABORT: event_kind = `EV_CFG_DROP;
+                    `CFG_TRIAL: event_kind = `EV_CFG_TRIAL;
+                    default: event_kind = `EV_CFG_TRIAL;
                 endcase
             end else begin
                 event_station = command_station;
@@ -100,6 +107,10 @@ module dispatch_order (
                     `CMD_CANCEL: event_kind = `EV_CANCEL;
                     `CMD_FINISH: event_kind = `EV_FINISH;
                     `CMD_REARM: event_kind = `EV_REARM;
+                    `CMD_MAINTAIN: event_kind = `EV_MAINTAIN;
+                    `CMD_RECOVER: event_kind = `EV_RECOVER;
+                    `CMD_TRIAL: event_kind = `EV_TRIAL;
+                    default: event_kind = `EV_SUBMIT;
                 endcase
             end
         end else begin
@@ -122,4 +133,3 @@ module dispatch_order (
         end
     end
 endmodule
-

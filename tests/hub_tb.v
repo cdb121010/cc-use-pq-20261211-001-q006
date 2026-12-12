@@ -9,20 +9,20 @@ module hub_tb;
     wire [3:0] switch_enable;
     reg cmd_valid;
     wire cmd_ready;
-    reg [1:0] cmd_kind;
+    reg [2:0] cmd_kind;
     reg [1:0] cmd_station;
     reg [11:0] cmd_ticket;
     reg [7:0] cmd_patience;
     reg cfg_valid;
     wire cfg_ready;
-    reg [1:0] cfg_kind;
+    reg [2:0] cfg_kind;
     reg [1:0] cfg_station;
     reg [47:0] cfg_data;
     wire event_valid;
     reg event_ready;
     wire [15:0] event_sequence;
     wire [31:0] event_tick;
-    wire [3:0] event_kind;
+    wire [4:0] event_kind;
     wire [3:0] event_result;
     wire [1:0] event_station;
     wire [11:0] event_ticket;
@@ -51,6 +51,12 @@ module hub_tb;
     wire inspect_trip_due;
     wire [1:0] inspect_quiet;
     wire [7:0] inspect_gap;
+    wire inspect_maint;
+    wire inspect_trial;
+    wire inspect_spent;
+    wire [11:0] inspect_trial_ticket;
+    wire [7:0] inspect_trial_remaining;
+    wire [7:0] inspect_trial_power;
     wire [40:0] inspect_live_profile;
     wire [40:0] inspect_draft_profile;
     wire [7:0] policy_epoch;
@@ -76,7 +82,7 @@ module hub_tb;
     wire [1:0] meter_report_station;
     wire [31:0] meter_report_sample;
     wire [111:0] meter_report_data;
-    reg [3:0] log_kind [0:255];
+    reg [4:0] log_kind [0:255];
     reg [3:0] log_result [0:255];
     reg [1:0] log_station [0:255];
     reg [11:0] log_ticket [0:255];
@@ -87,11 +93,11 @@ module hub_tb;
     integer log_size = 0;
     integer cycle_count = 0;
     integer variant = 0;
-    reg [173:0] stall_record;
+    reg [174:0] stall_record;
     reg stalled;
     reg [127:0] test_case;
     reg [8191:0] dump_path;
-    wire [173:0] frame = {
+    wire [174:0] frame = {
         event_sequence, event_tick, event_kind, event_result, event_station,
         event_ticket, event_epoch, event_before_phase, event_after_phase,
         event_trunk_before, event_west_before, event_east_before, event_detail
@@ -189,7 +195,7 @@ module hub_tb;
 
     function integer find_event;
         input integer start_index;
-        input [3:0] kind;
+        input [4:0] kind;
         input [11:0] ticket;
         integer i;
         begin
@@ -202,7 +208,7 @@ module hub_tb;
 
     task await_event;
         input integer start_index;
-        input [3:0] kind;
+        input [4:0] kind;
         input [11:0] ticket;
         output integer index;
         integer spins;
@@ -218,7 +224,7 @@ module hub_tb;
     endtask
 
     task drive_command;
-        input [1:0] kind;
+        input [2:0] kind;
         input [1:0] station;
         input [11:0] ticket;
         input [7:0] patience;
@@ -237,17 +243,28 @@ module hub_tb;
     endtask
 
     task command;
-        input [1:0] kind;
+        input [2:0] kind;
         input [1:0] station;
         input [11:0] ticket;
         input [7:0] patience;
         input [3:0] result;
         integer before_log;
         integer hit;
+        reg [4:0] expected_event;
         begin
+            case (kind)
+                `CMD_SUBMIT: expected_event = `EV_SUBMIT;
+                `CMD_CANCEL: expected_event = `EV_CANCEL;
+                `CMD_FINISH: expected_event = `EV_FINISH;
+                `CMD_REARM: expected_event = `EV_REARM;
+                `CMD_MAINTAIN: expected_event = `EV_MAINTAIN;
+                `CMD_RECOVER: expected_event = `EV_RECOVER;
+                `CMD_TRIAL: expected_event = `EV_TRIAL;
+                default: expected_event = `EV_SUBMIT;
+            endcase
             before_log = log_size;
             drive_command(kind, station, ticket, patience);
-            await_event(before_log, {2'd0, kind}, ticket, hit);
+            await_event(before_log, expected_event, ticket, hit);
             if (log_result[hit] !== result || log_station[hit] !== station)
                 $fatal(1, "cmd kind=%0d station=%0d ticket=%0d expected=%0d got=%0d",
                        kind, station, ticket, result, log_result[hit]);
@@ -276,7 +293,7 @@ module hub_tb;
     endfunction
 
     task configure;
-        input [1:0] kind;
+        input [2:0] kind;
         input [1:0] station;
         input [47:0] data;
         input [3:0] result;
@@ -293,7 +310,8 @@ module hub_tb;
                 @(posedge clk);
             @(negedge clk);
             cfg_valid = 0;
-            await_event(before_log, 4'd9 + {2'd0, kind}, 0, hit);
+            await_event(before_log, kind == `CFG_TRIAL ? `EV_CFG_TRIAL :
+                                                  5'd9 + {2'd0, kind}, 0, hit);
             if (log_result[hit] !== result || log_station[hit] !== station)
                 $fatal(1, "cfg kind=%0d station=%0d expected=%0d got=%0d",
                       kind, station, result, log_result[hit]);
@@ -372,6 +390,7 @@ module hub_tb;
                 reserve_pressure;
                 ticket_replay;
                 restart_case;
+                maintenance_case;
             end
         end else if (test_case == "linked") linked_supply;
         else if (test_case == "derating") derating;
@@ -382,6 +401,7 @@ module hub_tb;
         else if (test_case == "reserve") reserve_pressure;
         else if (test_case == "tickets") ticket_replay;
         else if (test_case == "restart") restart_case;
+        else if (test_case == "maintenance") maintenance_case;
         else $fatal(1, "unknown integration case %0s", test_case);
         $display("PASS hub case=%0s variant=%0d", test_case, variant);
         $finish;

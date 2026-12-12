@@ -1,4 +1,6 @@
 
+`include "hub_codes.vh"
+
 module care_power_hub (
     input wire         clk,
     input wire         rst_n,
@@ -7,14 +9,14 @@ module care_power_hub (
 
     input wire         cmd_valid,
     output wire        cmd_ready,
-    input wire [1:0]   cmd_kind,
+    input wire [2:0]   cmd_kind,
     input wire [1:0]   cmd_station,
     input wire [11:0]  cmd_ticket,
     input wire [7:0]   cmd_patience,
 
     input wire         cfg_valid,
     output wire        cfg_ready,
-    input wire [1:0]   cfg_kind,
+    input wire [2:0]   cfg_kind,
     input wire [1:0]   cfg_station,
     input wire [47:0]  cfg_data,
 
@@ -22,7 +24,7 @@ module care_power_hub (
     input wire         event_ready,
     output wire [15:0] event_sequence,
     output wire [31:0] event_tick,
-    output wire [3:0]  event_kind,
+    output wire [4:0]  event_kind,
     output wire [3:0]  event_result,
     output wire [1:0]  event_station,
     output wire [11:0] event_ticket,
@@ -52,6 +54,12 @@ module care_power_hub (
     output wire        inspect_trip_due,
     output wire [1:0]  inspect_quiet,
     output wire [7:0]  inspect_gap,
+    output wire        inspect_maint,
+    output wire        inspect_trial,
+    output wire        inspect_spent,
+    output wire [11:0] inspect_trial_ticket,
+    output wire [7:0]  inspect_trial_remaining,
+    output wire [7:0]  inspect_trial_power,
     output wire [40:0] inspect_live_profile,
     output wire [40:0] inspect_draft_profile,
 
@@ -98,7 +106,28 @@ module care_power_hub (
     wire [31:0] gap_remaining;
     wire [11:0] waiting_reasons;
     wire [31:0] station_cost;
-    wire [3:0] metered_energized = leased & ~isolated & ~run_deadline;
+    wire [3:0] metered_energized = (leased | trial_energized) & ~isolated & ~run_deadline;
+
+    wire [3:0] maintenance_mask;
+    wire [3:0] trial_active;
+    wire [31:0] trial_load;
+    wire [3:0] trial_due;
+    wire [3:0] trial_was_on;
+    wire [3:0] trial_energized;
+    wire [31:0] trial_remaining_bus;
+    wire [11:0] bay_ticket;
+    wire [7:0] bay_remaining;
+    wire [7:0] bay_power;
+    wire [7:0] bay_span;
+    wire [1:0] frozen_orders;
+    wire [1:0] zone_drained;
+    wire [3:0] plan_result;
+    wire [3:0] maintenance_result;
+    wire maintain_pulse;
+    wire recover_pulse;
+    wire trial_start_pulse;
+    wire trial_end_pulse;
+    wire policy_apply;
 
     wire [40:0] request_profile;
     wire [3:0] config_result;
@@ -109,12 +138,12 @@ module care_power_hub (
     wire grant_candidate;
     wire [1:0] grant_station;
     wire [1:0] change_station;
-    wire [3:0] change_kind;
+    wire [4:0] change_kind;
     wire proposed_record;
     wire record_ready;
     wire fire;
-    wire [125:0] record_body;
-    wire [125:0] published_body;
+    wire [126:0] record_body;
+    wire [126:0] published_body;
 
     wire [11:0] waiting_ticket;
     wire [7:0] waiting_epoch;
@@ -145,10 +174,12 @@ module care_power_hub (
             event_before_phase, event_after_phase, event_trunk_before,
             event_west_before, event_east_before, event_detail} = published_body;
 
+    assign policy_apply = cfg_ready && cfg_kind != `CFG_TRIAL;
+
     site_policy contractbook (
         .clk(clk),
         .rst_n(rst_n),
-        .apply(cfg_ready),
+        .apply(policy_apply),
         .opcode(cfg_kind),
         .target(cfg_station),
         .value(cfg_data),
@@ -184,6 +215,7 @@ module care_power_hub (
         .command_patience(cmd_patience),
         .leased(leased),
         .isolated(isolated),
+        .frozen_mask(maintenance_mask),
         .submission_result(submission_result),
         .cancellation_result(cancellation_result),
         .inspect_station(inspect_station),
@@ -211,6 +243,7 @@ module care_power_hub (
         .expired(expired),
         .isolated(isolated),
         .cooling(cooling),
+        .maintenance(maintenance_mask),
         .priority_job(priority_job),
         .ages(ages),
         .surge_costs(surge_costs),
@@ -252,6 +285,7 @@ module care_power_hub (
         .event_epoch(active_epoch),
         .event_gap(required_gap),
         .event_contract(active_contract),
+        .trial_load(trial_load),
         .leased(leased),
         .settle_due(settle_due),
         .deadline(run_deadline),
@@ -272,6 +306,7 @@ module care_power_hub (
         .release_lease(release_lease),
         .change_station(change_station),
         .required_gap(required_gap),
+        .trial_permit(trial_energized),
         .isolated(isolated),
         .cooling(cooling),
         .switch_enable(switch_enable),
@@ -291,6 +326,7 @@ module care_power_hub (
         .run_deadlines(run_deadline),
         .wait_deadlines(expired),
         .startup_done(settle_due),
+        .trial_due(trial_due),
         .isolated(isolated),
         .command_valid(cmd_valid),
         .command_ready(cmd_ready),
@@ -308,6 +344,66 @@ module care_power_hub (
         .event_station(change_station)
     );
 
+    genvar bay_index;
+    generate
+        for (bay_index = 0; bay_index < 4; bay_index = bay_index + 1) begin : trial_gating
+            assign trial_energized[bay_index] =
+                trial_active[bay_index] &&
+                trial_remaining_bus[bay_index*8 +: 8] != 8'd0;
+        end
+    endgenerate
+
+    maintenance_bay bay (
+        .clk(clk),
+        .rst_n(rst_n),
+        .apply_config(cfg_ready),
+        .config_opcode(cfg_kind),
+        .config_target(cfg_station),
+        .config_value(cfg_data),
+        .plan_result(plan_result),
+        .command_kind(cmd_kind),
+        .command_station(cmd_station),
+        .command_ticket(cmd_ticket),
+        .command_result(maintenance_result),
+        .maintain_fire(maintain_pulse),
+        .recover_fire(recover_pulse),
+        .trial_start_fire(trial_start_pulse),
+        .trial_end_fire(trial_end_pulse),
+        .record_kind(change_kind),
+        .record_fire(fire),
+        .trip_fire(trip),
+        .event_station(change_station),
+        .leased(leased),
+        .isolated(isolated),
+        .trip_due(trips),
+        .pending(pending),
+        .trunk_used(trunk_used),
+        .west_used(west_used),
+        .east_used(east_used),
+        .trunk_limit(trunk_limit),
+        .west_limit(west_limit),
+        .east_limit(east_limit),
+        .inspect_station(inspect_station),
+        .maintenance_mask(maintenance_mask),
+        .trial_active(trial_active),
+        .trial_load(trial_load),
+        .trial_due(trial_due),
+        .trial_was_on(trial_was_on),
+        .trial_remaining_bus(trial_remaining_bus),
+        .event_plan_ticket(bay_ticket),
+        .event_plan_power(bay_power),
+        .event_plan_span(bay_span),
+        .event_remaining(bay_remaining),
+        .frozen_orders(frozen_orders),
+        .zone_drained(zone_drained),
+        .inspect_maint(inspect_maint),
+        .inspect_trial(inspect_trial),
+        .inspect_spent(inspect_spent),
+        .inspect_ticket(inspect_trial_ticket),
+        .inspect_remaining(inspect_trial_remaining),
+        .inspect_power(inspect_trial_power)
+    );
+
     operation_record transaction (
         .fire(fire),
         .kind(change_kind),
@@ -319,6 +415,8 @@ module care_power_hub (
         .submission_result(submission_result),
         .cancellation_result(cancellation_result),
         .completion_result(completion_result),
+        .maintenance_result(maintenance_result),
+        .plan_result(plan_result),
         .epoch(policy_epoch),
         .request_profile(request_profile),
         .station_isolated(isolated[change_station]),
@@ -335,6 +433,14 @@ module care_power_hub (
         .phase(active_phase),
         .lease_gap(required_gap),
         .lease_contract(active_contract),
+        .station_maint(maintenance_mask[change_station]),
+        .station_trial(trial_was_on[change_station]),
+        .zone_frozen(frozen_orders),
+        .zone_drained(zone_drained[change_station[1]]),
+        .plan_ticket(bay_ticket),
+        .plan_power(bay_power),
+        .plan_span(bay_span),
+        .trial_remaining(bay_remaining),
         .trunk_used(trunk_used),
         .west_used(west_used),
         .east_used(east_used),
@@ -345,12 +451,16 @@ module care_power_hub (
         .released(release_lease),
         .tripped(trip),
         .rearmed(rearm),
+        .maintain_pulse(maintain_pulse),
+        .recover_pulse(recover_pulse),
+        .trial_start_pulse(trial_start_pulse),
+        .trial_end_pulse(trial_end_pulse),
         .body(record_body)
     );
 
     event_fifo #(
         .ADDRESS_BITS(3),
-        .BODY_WIDTH(126)
+        .BODY_WIDTH(127)
     ) journal (
         .clk(clk),
         .rst_n(rst_n),

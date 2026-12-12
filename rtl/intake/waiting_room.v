@@ -17,6 +17,7 @@ module waiting_room (
     input wire [7:0]   command_patience,
     input wire [3:0]   leased,
     input wire [3:0]   isolated,
+    input wire [3:0]   frozen_mask,
     output reg [3:0]   submission_result,
     output reg [3:0]   cancellation_result,
 
@@ -74,6 +75,7 @@ module waiting_room (
         submission_result = `RESULT_OK;
         if (command_ticket == 0 || command_patience == 0)
             submission_result = `RESULT_INVALID;
+        // A protection lock closes intake; maintenance alone still accepts orders.
         else if (isolated[command_station])
             submission_result = `RESULT_OFFLINE;
         else if (pending[command_station] || leased[command_station])
@@ -100,7 +102,10 @@ module waiting_room (
             end
         end else begin
             for (station = 0; station < 4; station = station + 1) begin
-                if (pending[station] && age[station] < patience[station])
+                // Maintenance freezes the patience budget: held orders neither
+                // age nor expire while their branch is under maintenance.
+                if (pending[station] && !frozen_mask[station] &&
+                    age[station] < patience[station])
                     age[station] <= age[station] + 1'b1;
             end
 

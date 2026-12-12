@@ -263,6 +263,130 @@ task ticket_replay;
     end
 endtask
 
+task maintenance_case;
+    integer mark;
+    integer start_ev;
+    integer submit_ev;
+    integer end_ev;
+    integer trip_ev;
+    integer grant_ev;
+    integer i;
+    reg [7:0] frozen_age;
+    reg [47:0] trial_plan;
+    reg [111:0] report;
+    begin
+        reset_hub;
+        // Generous trunk and east branch so the four-beat bound measures arbitration,
+        // not capacity; west stays tight enough to expose trial budget checks.
+        set_limits(90, 40, 62);
+        // Pre-loaded single-use credential for the west branch: reduced power 10, span 6.
+        trial_plan = {20'd0, 8'd6, 8'd10, 12'd777};
+        configure(`CFG_TRIAL, 0, trial_plan, `RESULT_OK);
+        configure(`CFG_TRIAL, 0, {20'd0, 8'd6, 8'd10, 12'd0}, `RESULT_INVALID);
+        configure(`CFG_TRIAL, 2, {20'd0, 8'd6, 8'd10, 12'd888}, `RESULT_OK);
+
+        // Existing west lease must be allowed to finish its contract.
+        command(`CMD_SUBMIT, 0, 1001, 90, `RESULT_OK);
+        await_event(0, `EV_GRANT, 1001, mark);
+        command(`CMD_MAINTAIN, 1, 0, 0, `RESULT_OK);
+        check(inspect_maint && inspect_maint === 1'b1, "west branch enters maintenance");
+        inspect_station = 0;
+        check(inspect_maint, "maintenance view follows the whole branch");
+        check(switch_enable[0], "already leased equipment keeps its contract");
+
+        // New ordinary orders can still be received but cannot start; patience freezes.
+        command(`CMD_SUBMIT, 1, 1002, 90, `RESULT_OK);
+        inspect_station = 1;
+        cycles(4);
+        check(inspect_wait_reason == `WAIT_MAINT, "held order parked behind maintenance");
+        frozen_age = inspect_wait_age;
+        cycles(4);
+        check(inspect_wait_age == frozen_age, "frozen order must not consume patience budget");
+
+        // Trial before the branch drains is refused.
+        command(`CMD_TRIAL, 1, 777, 0, `RESULT_DRAIN);
+        check(!inspect_spent, "refused trial does not spend the credential");
+
+        // The other branch keeps operating while west is under maintenance.
+        command(`CMD_SUBMIT, 2, 1003, 90, `RESULT_OK);
+        await_event(0, `EV_GRANT, 1003, mark);
+        check(switch_enable[2], "ordinary work continues on the unaffected branch");
+
+        // Let the west lease finish, then the branch is drained and safe.
+        await_event(0, `EV_RUN_END, 1001, mark);
+        command(`CMD_TRIAL, 1, 776, 0, `RESULT_TICKET);
+        command(`CMD_TRIAL, 1, 777, 0, `RESULT_OK);
+        check(inspect_trial && inspect_spent, "accepted trial spends the single-use credential");
+        check(switch_enable[1], "trial permit energizes the designated station");
+        check(west_used == 10 && trunk_used == 10 + east_used, "trial power enters the shared ledger");
+        // While the trial is live it owns the station; the spent credential is checked after.
+        command(`CMD_TRIAL, 1, 777, 0, `RESULT_BUSY);
+
+        // An ordinary order on the unaffected branch is admitted while the trial is still live.
+        mark = log_size;
+        command(`CMD_SUBMIT, 3, 1004, 90, `RESULT_OK);
+        await_event(mark, `EV_SUBMIT, 1004, submit_ev);
+
+        await_event(0, `EV_TRIAL_END, 777, end_ev);
+        check(log_detail[end_ev][19:12] == 10 && log_detail[end_ev][27:20] == 0,
+              "trial end record carries trial power and exhausted remaining span");
+        check(inspect_maint && !inspect_trial, "branch stays in maintenance after the trial");
+        check(west_used == 0, "ledger releases trial power at the audited end");
+
+        // With east budget available, the held order grants within four beats of intake
+        // and never later than four beats after the trial window closes.
+        await_event(mark, `EV_GRANT, 1004, grant_ev);
+        check(log_tick[grant_ev] - log_tick[submit_ev] <= 4,
+              "other-branch ordinary order waits at most four beats with budget available");
+        check(log_tick[grant_ev] <= log_tick[end_ev] + 4,
+              "unaffected branch is not held back by the maintenance trial");
+
+        // Once the trial ends, reusing the consumed credential without a new plan is refused.
+        command(`CMD_TRIAL, 1, 777, 0, `RESULT_SPENT);
+
+        // A new plan re-arms the single-use credential.
+        configure(`CFG_TRIAL, 0, trial_plan, `RESULT_OK);
+        // Published limits still bind the trial: a legal but tight west branch cannot fit power 10.
+        set_limits(90, 8, 62);
+        command(`CMD_TRIAL, 1, 777, 0, `RESULT_CAPACITY);
+        set_limits(90, 40, 62);
+
+        // Fault during a second trial: protection trips, rearm alone does not resume the queue.
+        command(`CMD_TRIAL, 1, 777, 0, `RESULT_OK);
+        check(switch_enable[1], "freshly armed credential allows another trial");
+        #1 fault[1] = 1'b1;
+        #1;
+        check(!switch_enable[1], "protection cuts the trial immediately");
+        await_event(0, `EV_TRIP, 777, trip_ev);
+        // bit16 identifies the trial; a frozen ordinary order may still be waiting
+        // at the same station, which bit[9:8] reports independently.
+        check(log_detail[trip_ev][16] === 1'b1, "trip receipt flags the maintenance trial");
+        check(log_detail[trip_ev][15:8] == 8'd10, "trip receipt carries the trial power");
+        fault = 0;
+        cycles(7);
+        // The held order is still parked with the age captured before the trials.
+        inspect_station = 1;
+        check(inspect_pending && inspect_wait_age == frozen_age,
+              "frozen order survives the trials without consuming patience");
+        command(`CMD_REARM, 1, 0, 0, `RESULT_OK);
+        // Even with the fault cleared, a spent credential keeps recovery unsafe:
+        // only the maintainer ends maintenance after explicitly re-arming.
+        command(`CMD_RECOVER, 1, 0, 0, `RESULT_UNSAFE);
+        configure(`CFG_TRIAL, 0, trial_plan, `RESULT_OK);
+        command(`CMD_RECOVER, 1, 0, 0, `RESULT_OK);
+        check(!inspect_maint, "maintainer-only recovery clears the branch");
+
+        // Frozen queue resumes under normal budget; the same ticket is granted.
+        await_event(0, `EV_GRANT, 1002, mark);
+        check(log_ticket[mark] == 1002 && switch_enable[1],
+              "held order grants after recovery under normal budget");
+        poll(0, 1, report);
+        check(report[71:56] >= 1, "meter counts the trial energization as a start");
+        $display("WITNESS maintenance frozen_age=%0d trial_end_tick=%0d trip_tick=%0d",
+                 frozen_age, log_tick[end_ev], log_tick[trip_ev]);
+    end
+endtask
+
 task restart_case;
     integer index;
     reg [111:0] report;
